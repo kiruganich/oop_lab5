@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -57,6 +58,7 @@ void expect_keys(const Selection& selection, const std::int64_t* keys, std::size
 }
 
 void expect_sorted(const SmartphoneTree& tree) {
+    ASSERT_TRUE(tree.is_valid());
     const auto ascending = tree.inorder();
     const auto descending = tree.reverse_inorder();
     ASSERT_EQ(ascending.size(), tree.size());
@@ -221,7 +223,7 @@ TEST_F(LabTest, SearchReturnsStoredRecordAndOnlyWeakOwnership) {
     EXPECT_TRUE(tree.find(Smartphone(123)).expired());
 }
 
-TEST_F(LabTest, HeightForLeafBalancedAndSkewedTrees) {
+TEST_F(LabTest, HeightForLeafAndBalancedTree) {
     SmartphoneTree tree;
     tree.insert(Smartphone(200));
     EXPECT_EQ(tree.height(), 1u);
@@ -230,7 +232,8 @@ TEST_F(LabTest, HeightForLeafBalancedAndSkewedTrees) {
     EXPECT_EQ(tree.height(), 2u);
     tree.insert(Smartphone(400));
     tree.insert(Smartphone(500));
-    EXPECT_EQ(tree.height(), 4u);
+    EXPECT_EQ(tree.height(), 3u);
+    EXPECT_TRUE(tree.is_valid());
 }
 
 TEST_F(LabTest, ForwardAndReverseTraversalsMatchExpectedPrices) {
@@ -609,10 +612,12 @@ TEST_F(LabTest, MoveFromEmptyTreeClearsDestination) {
     EXPECT_TRUE(another.empty());
 }
 
-TEST_F(LabTest, LongSkewedTreeCanBeClearedAndReused) {
+TEST_F(LabTest, SortedInputCanBeClearedAndReused) {
     SmartphoneTree tree;
     for (std::int64_t price = 0; price < 4096; ++price) tree.insert(Smartphone(price));
     EXPECT_EQ(tree.size(), 4096u);
+    EXPECT_LE(tree.height(), 17u);
+    EXPECT_TRUE(tree.is_valid());
     const auto reference = tree.find(Smartphone(4095));
     tree.clear();
     EXPECT_TRUE(reference.expired());
@@ -646,6 +651,61 @@ TEST_F(LabTest, MixedOperationsKeepBstInvariantAndMembership) {
     }
     for (std::size_t i = 0; i < 96; ++i)
         EXPECT_EQ(!tree.find(Smartphone(static_cast<std::int64_t>(i))).expired(), present[i]);
+}
+
+TEST_F(LabTest, AllFourInsertionRotationsPreserveRecordsAndWeakReferences) {
+    const std::int64_t orders[][3] = {{300, 200, 100}, {100, 200, 300},
+                                      {300, 100, 200}, {100, 300, 200}};
+    for (const auto& order : orders) {
+        SmartphoneTree tree;
+        Selection::Reference references[3];
+        for (std::size_t i = 0; i < 3; ++i) {
+            ASSERT_TRUE(tree.insert(Smartphone("Phone", "OS", order[i], 4.5)));
+            references[i] = tree.find(Smartphone(order[i]));
+            ASSERT_TRUE(tree.is_valid());
+        }
+        EXPECT_EQ(tree.height(), 2u);
+        EXPECT_EQ(Smartphone::alive_count(), 3u);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto before = references[i].lock();
+            const auto after = tree.find(Smartphone(order[i])).lock();
+            ASSERT_TRUE(before);
+            EXPECT_EQ(before.get(), after.get());
+        }
+        expect_sorted(tree);
+    }
+}
+
+TEST_F(LabTest, DeletionRebalancesWhenHeavyChildHasEqualHeightChildren) {
+    const std::int64_t orders[][5] = {{400, 200, 500, 100, 300}, {200, 100, 400, 300, 500}};
+    const std::int64_t removed[] = {500, 100};
+    for (std::size_t i = 0; i < 2; ++i) {
+        SmartphoneTree tree;
+        for (const auto price : orders[i]) tree.insert(Smartphone(price));
+        ASSERT_TRUE(tree.remove(Smartphone(removed[i])));
+        EXPECT_EQ(tree.size(), 4u);
+        EXPECT_EQ(tree.height(), 3u);
+        expect_sorted(tree);
+    }
+}
+
+TEST_F(LabTest, SortedAndReverseSortedInputsKeepLogarithmicHeight) {
+    for (const bool reverse : {false, true}) {
+        SmartphoneTree tree;
+        constexpr std::int64_t count = 30000;
+        for (std::int64_t i = 0; i < count; ++i)
+            ASSERT_TRUE(tree.insert(Smartphone(reverse ? count - i : i)));
+        EXPECT_EQ(tree.size(), static_cast<std::size_t>(count));
+        EXPECT_LE(tree.height(), 30u);
+        expect_sorted(tree);
+        for (std::int64_t i = 0; i < count; ++i) {
+            ASSERT_TRUE(tree.remove(Smartphone(reverse ? count - i : i)));
+            if ((i % 1024) == 0) { ASSERT_TRUE(tree.is_valid()); }
+        }
+        EXPECT_TRUE(tree.empty());
+        EXPECT_EQ(tree.height(), 0u);
+        EXPECT_TRUE(tree.is_valid());
+    }
 }
 
 } // namespace
