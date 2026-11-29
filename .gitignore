@@ -1,0 +1,11 @@
+build/
+build-*/
+.local/
+out/
+*.pdf
+*.exe
+*.o
+*.obj
+.vs/
+.vscode/
+.idea/
