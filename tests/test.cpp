@@ -95,6 +95,18 @@ public:
     }
 };
 
+class FailAfter final : public Criterion {
+public:
+    explicit FailAfter(std::size_t accepted) : remaining_(accepted) {}
+    bool matches(const Smartphone&) const override {
+        if (remaining_ == 0) throw std::runtime_error("Criterion failed");
+        --remaining_;
+        return true;
+    }
+private:
+    mutable std::size_t remaining_;
+};
+
 class TrackedCriterion final : public Criterion {
 public:
     explicit TrackedCriterion(bool& destroyed) : destroyed_(destroyed) {}
@@ -275,10 +287,11 @@ TEST_F(LabTest, RemoveNodeWithLeftChild) {
     SmartphoneTree tree;
     tree.insert(Smartphone(300));
     tree.insert(Smartphone(200));
+    tree.insert(Smartphone(400));
     tree.insert(Smartphone(100));
     EXPECT_TRUE(tree.remove(Smartphone(200)));
-    const std::int64_t expected[] = {100, 300};
-    expect_keys(tree.inorder(), expected, 2);
+    const std::int64_t expected[] = {100, 300, 400};
+    expect_keys(tree.inorder(), expected, 3);
     expect_sorted(tree);
 }
 
@@ -706,6 +719,184 @@ TEST_F(LabTest, SortedAndReverseSortedInputsKeepLogarithmicHeight) {
         EXPECT_EQ(tree.height(), 0u);
         EXPECT_TRUE(tree.is_valid());
     }
+}
+
+TEST_F(LabTest, AllSixKeyPermutationsKeepAvlInvariantDuringFullRemoval) {
+    std::int64_t order[] = {0, 1, 2, 3, 4, 5};
+    do {
+        for (const bool reverse : {false, true}) {
+            SmartphoneTree tree;
+            for (const auto price : order) {
+                ASSERT_TRUE(tree.insert(Smartphone(price)));
+                ASSERT_TRUE(tree.is_valid());
+            }
+            const auto view = tree.inorder();
+            for (std::size_t i = 0; i < 6; ++i) {
+                const auto price = order[reverse ? 5 - i : i];
+                ASSERT_TRUE(tree.remove(Smartphone(price)));
+                ASSERT_TRUE(view.at(static_cast<std::size_t>(price)).expired());
+                EXPECT_EQ(tree.size(), 5 - i);
+                EXPECT_EQ(Smartphone::alive_count(), 5 - i);
+                expect_sorted(tree);
+            }
+            EXPECT_TRUE(tree.empty());
+            EXPECT_EQ(tree.height(), 0u);
+        }
+    } while (std::next_permutation(order, order + 6));
+}
+
+TEST_F(LabTest, MixedInsertRemoveAndSearchMatchIndependentMembershipModel) {
+    const std::uint32_t seeds[] = {1u, 42u, 0x12345678u, 0xabcdef01u};
+    for (auto state : seeds) {
+        SmartphoneTree tree;
+        bool present[257]{};
+        std::size_t expected_size = 0;
+        for (int step = 0; step < 4000; ++step) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            const auto index = static_cast<std::size_t>((state >> 8) % 257);
+            const Smartphone key(static_cast<std::int64_t>(index));
+            switch (state % 3) {
+                case 0: {
+                    const bool added = tree.insert(Smartphone("P", "OS", key.price(), 4.5));
+                    ASSERT_EQ(added, !present[index]);
+                    if (added) { present[index] = true; ++expected_size; }
+                    break;
+                }
+                case 1: {
+                    const bool removed = tree.remove(key);
+                    ASSERT_EQ(removed, present[index]);
+                    if (removed) { present[index] = false; --expected_size; }
+                    break;
+                }
+                default: {
+                    const auto found = tree.find(key).lock();
+                    ASSERT_EQ(static_cast<bool>(found), present[index]);
+                    if (found) { EXPECT_EQ(found->model(), "P"); EXPECT_EQ(found->price(), key.price()); }
+                }
+            }
+            ASSERT_EQ(tree.size(), expected_size);
+            ASSERT_TRUE(tree.is_valid());
+            EXPECT_EQ(Smartphone::alive_count(), expected_size + 1);
+            if ((step % 31) == 0) { expect_sorted(tree); }
+        }
+        for (std::size_t i = 0; i < 257; ++i)
+            EXPECT_EQ(!tree.find(Smartphone(static_cast<std::int64_t>(i))).expired(), present[i]);
+        tree.clear();
+        EXPECT_EQ(Smartphone::alive_count(), 0u);
+    }
+}
+
+TEST_F(LabTest, EveryCriterionExceptionPositionKeepsRecordsAndViewsIntact) {
+    SmartphoneTree tree;
+    for (std::int64_t price = 0; price < 33; ++price) tree.insert(Smartphone(price));
+    const auto view = tree.inorder();
+    for (std::size_t accepted = 0; accepted < tree.size(); ++accepted) {
+        const FailAfter criterion(accepted);
+        EXPECT_THROW(tree.select(criterion), std::runtime_error);
+        EXPECT_EQ(Smartphone::alive_count(), 33u);
+        EXPECT_EQ(tree.size(), 33u);
+        ASSERT_TRUE(tree.is_valid());
+        for (std::size_t i = 0; i < view.size(); ++i) EXPECT_EQ(view.at(i).use_count(), 1);
+    }
+    EXPECT_EQ(tree.select(FailAfter(33)).size(), 33u);
+}
+
+TEST_F(LabTest, DuplicateAfterRotationsKeepsPayloadHeightAndIdentity) {
+    SmartphoneTree tree;
+    for (std::int64_t i = 0; i < 100; ++i)
+        tree.insert(Smartphone("Original", "OS", i, 4.5));
+    const auto reference = tree.find(Smartphone(50));
+    const auto original = reference.lock();
+    const auto height = tree.height();
+    EXPECT_FALSE(tree.insert(Smartphone("Changed", "Other", 50, 1.0)));
+    const auto found = tree.find(Smartphone(50)).lock();
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found.get(), original.get());
+    EXPECT_EQ(found->model(), "Original");
+    EXPECT_EQ(tree.size(), 100u);
+    EXPECT_EQ(tree.height(), height);
+    EXPECT_EQ(Smartphone::alive_count(), 100u);
+    EXPECT_TRUE(tree.is_valid());
+}
+
+TEST_F(LabTest, KeyAliasingRemovedRecordIsSafeWithTwoChildren) {
+    SmartphoneTree tree;
+    fill_tree(tree);
+    const auto reference = tree.find(Smartphone(40000));
+    auto key = reference.lock();
+    ASSERT_TRUE(key);
+    EXPECT_TRUE(tree.remove(*key));
+    EXPECT_EQ(tree.size(), 7u);
+    EXPECT_FALSE(reference.expired());
+    EXPECT_EQ(Smartphone::alive_count(), 8u);
+    expect_sorted(tree);
+    key.reset();
+    EXPECT_TRUE(reference.expired());
+    EXPECT_EQ(Smartphone::alive_count(), 7u);
+}
+
+TEST_F(LabTest, SelectionOfExpiredReferencesSupportsGrowthCopyAndMove) {
+    SmartphoneTree tree;
+    tree.insert(Smartphone(100));
+    const auto reference = tree.find(Smartphone(100));
+    tree.clear();
+    Selection source;
+    for (int i = 0; i < 33; ++i) source.push_back(reference);
+    Selection copy(source);
+    Selection moved(std::move(copy));
+    EXPECT_TRUE(copy.empty());
+    EXPECT_EQ(moved.size(), 33u);
+    EXPECT_EQ(moved.capacity(), 64u);
+    for (std::size_t i = 0; i < moved.size(); ++i) EXPECT_FALSE(moved.at(i).lock());
+    EXPECT_EQ(Smartphone::alive_count(), 0u);
+}
+
+TEST_F(LabTest, SelectionMoveAssignmentDoesNotOwnEitherTreeRecords) {
+    SmartphoneTree first, second;
+    first.insert(Smartphone(100));
+    second.insert(Smartphone(200));
+    auto source = first.inorder();
+    auto target = second.inorder();
+    target = std::move(source);
+    EXPECT_EQ(Smartphone::alive_count(), 2u);
+    EXPECT_FALSE(second.find(Smartphone(200)).expired());
+    EXPECT_EQ(target.at(0).lock()->price(), 100);
+    second.clear();
+    EXPECT_FALSE(target.at(0).expired());
+    first.clear();
+    EXPECT_TRUE(target.at(0).expired());
+}
+
+TEST_F(LabTest, EmptySelectionSwapAndRepeatedMovesAreSafe) {
+    SmartphoneTree tree;
+    tree.insert(Smartphone(100));
+    Selection empty;
+    auto full = tree.inorder();
+    empty.swap(full);
+    EXPECT_TRUE(full.empty());
+    EXPECT_EQ(empty.size(), 1u);
+    full.swap(full);
+    empty.swap(empty);
+    Selection twice(std::move(full));
+    twice = std::move(full);
+    full.push_back(empty.at(0));
+    EXPECT_EQ(full.size(), 1u);
+    EXPECT_EQ(empty.size(), 1u);
+    EXPECT_TRUE(twice.empty());
+}
+
+TEST_F(LabTest, RatingEndpointsAndThresholdAtFiveHaveExactPredicateSemantics) {
+    SmartphoneTree tree;
+    tree.insert(Smartphone("Zero", "OS", 0, 0.0));
+    tree.insert(Smartphone("BelowFive", "OS", 1, std::nextafter(5.0, 0.0)));
+    tree.insert(Smartphone("Five", "OS", std::numeric_limits<std::int64_t>::max(), 5.0));
+    EXPECT_EQ(tree.select(MinimumRating(-0.0)).size(), 3u);
+    const auto selected = tree.select(MinimumRating(5.0));
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected.at(0).lock()->model(), "Five");
+    expect_sorted(tree);
 }
 
 } // namespace
